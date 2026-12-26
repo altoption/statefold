@@ -36,8 +36,9 @@ Reference implementation with tests: [`test/confirm.ts`](https://github.com/alto
 
 ## Effects: which form
 
-- **The handler calls the API** and reports back, using the state `send` returns: `if (send({ type: "confirm" }).phase !== "running") return;`. Choose this for one call in one component.
-- **The reducer returns effects as data** (`{ state, effects }`, run by `useEffectMachine` or `createEffectStore`). Choose this when a test must prove the call was requested exactly once, when one event triggers several effects, or when the machine also runs outside React. Test with `replayEffects`. Reference: [`test/save.ts`](https://github.com/altoption/statefold/blob/main/test/save.ts).
+- Use the state returned by `send` for an immediate read. A repeated event can return the same phase. Checking for `running` alone cannot tell you whether this event started work.
+- For a request, emit an effect only on the transition that starts it. Return `{ state, effects: [] }` for ignored events. Run effects through `useEffectMachine` or `createEffectStore`. Keep network calls out of render and phase watchers.
+- Replay the triggering event twice and assert the effect count as well as the final state. Cover failure and explicit retry. See [the delete machine](https://github.com/altoption/statefold/blob/main/test/delete.ts) and [its tests](https://github.com/altoption/statefold/blob/main/test/delete.test.ts).
 
 ## Rules for the machine file
 
