@@ -1,225 +1,196 @@
-# statefold
+![Statefold](docs/statefold.svg)
 
-State machines as plain reducers. A screen's logic is one pure function, `(state, event) => state`. Components send events and render the state. Side effects are returned as data and run at the edge.
+# One React screen. One place to read its rules.
 
-- **328 bytes** for the core and **332 bytes** for the React hooks (minified and gzipped), with no dependencies.
-- Works with TypeScript or plain JavaScript, ESM or CommonJS, in the browser or in Node.
-- React hooks are optional. The core runs anywhere: web components, Vue, Svelte, a server.
+**If a user hits Enter twice, how many deletes do you send?**
+
+A disabled button tells you what the screen looks like. To find out what the second submit actually does, you might have to trace a handler, a loading flag and an effect that watches it. With Statefold, you can answer that question in a test before you even write the component.
+
+```ts
+const { state, effects } = replayEffects(deletion, init(), [
+  { type: "start", name: "Acme" },
+  { type: "type", value: "Acme" },
+  { type: "confirm" },
+  { type: "confirm" },
+]);
+
+expect(state.phase).toBe("running");
+expect(effects).toEqual([{ type: "delete" }]);
+```
+
+Both clicks end in `running`. **Only the first asks for a delete.** The test checks both facts without mounting React, mocking a network call or waiting on a timer.
+
+[React walkthrough](#build-a-delete-dialog) · [For coding agents](#give-your-coding-agent-a-reproducible-bug) · [API](#api) · [Tests](test/delete.test.ts)
 
 ```sh
 npm install statefold
 ```
 
-## The problem
+**328 B core · 332 B optional React hooks** (minified and gzipped) · Zero runtime dependencies in the core · TypeScript and JavaScript · ESM and CommonJS
 
-UI logic tends to spread out. A confirm dialog ends up as five `useState` calls, three handlers and a `useEffect`, and the rules live in the gaps between them: can you cancel while the request is running? What does a second click do? Does the error clear when the user types again?
+## What changes in your component
 
-Those rules are hard to see and harder to test, because the only way to exercise them is to render the component and click.
+Statefold is a small library for writing state machines as plain reducers. The component sends events and renders the current phase. A reducer decides which events are allowed and can describe any work they should trigger.
 
-statefold puts every rule in one function, so each one is a line you can read and a test that runs in a millisecond.
+| Question | Where to look |
+| --- | --- |
+| Can this form be saving and showing a previous failure? | A single `phase` replaces competing booleans. TypeScript can restrict the error message to the error phase. |
+| Can I use the result in this handler? | `send(event)` returns the next machine state immediately. React renders on its own schedule. |
+| Which click made the request? | The accepted transition returns an effect as data. A runner performs it from `send`, outside render. |
+| What did the agent change? | Review the transition and the event sequence that exercises it, even if the JSX also changed. |
 
-## Thirty seconds
+If you already use `useReducer`, you know the pattern. Statefold adds a synchronous return value, a way to run effects directly from transitions, and helpers for replaying events. You can adopt it for one troublesome dialog without introducing a provider or moving the rest of the app into a store.
 
-**1. Write the machine.** It is a plain function. It imports nothing.
+## Give your coding agent a reproducible bug
+
+Try this task with Claude Code, Codex or your editor’s agent.
+
+> A user presses Enter twice while deleting a project. Write a failing replay test that sends both confirmations before the request finishes. Assert that only one delete is requested. Keep retry available after a failure. Fix the transition, then show me the test and the rule that changed.
+
+That last sentence makes review concrete. A patch that merely disables the button leaves the replay test red. A patch that blocks every future attempt fails the retry case. The same small test gives the next agent a way to check its change.
+
+The package ships an [agent guide](AGENTS.md). Add this to your project’s `AGENTS.md` or `CLAUDE.md`:
+
+```md
+When a React flow has conflicting flags, async results or rules spread
+across handlers, read node_modules/statefold/AGENTS.md. Reproduce the
+bug as a sequence of events first. Assert the final state and requested
+effects. Leave independent inputs and toggles alone.
+```
+
+## Build a delete dialog
+
+### 1. Define the rules in TypeScript
+
+The user must type the project name. Once deletion starts, a second confirmation and a cancel both do nothing. After failure, only an explicit retry starts another request.
+
+Save this as `delete.ts`. It is the [machine used in the tests](test/delete.ts).
 
 ```ts
-// confirm.ts
-export type ConfirmState = {
-  phase: "idle" | "confirming" | "running" | "done" | "error";
-  requireText: string | null;
-  typed: string;
-  error: string | null;
-};
+import type { Step } from "statefold";
 
-export type ConfirmEvent =
-  | { type: "start"; requireText?: string }
+type State =
+  | { phase: "idle" }
+  | { phase: "running" }
+  | { phase: "done" }
+  | { phase: "confirming"; name: string; typed: string }
+  | { phase: "error"; message: string };
+
+type Event =
+  | { type: "start"; name: string }
   | { type: "type"; value: string }
-  | { type: "cancel" }
-  | { type: "confirm" }
-  | { type: "succeeded" }
+  | { type: "confirm" | "cancel" | "retry" | "succeeded" }
   | { type: "failed"; message: string };
 
-export const confirmInit = (): ConfirmState => ({ phase: "idle", requireText: null, typed: "", error: null });
+type Effect = { type: "delete" };
 
-export const canConfirm = (s: ConfirmState) =>
-  s.phase === "confirming" && (s.requireText === null || s.typed.trim() === s.requireText);
+export const init = (): State => ({ phase: "idle" });
+export const canConfirm = (s: State) =>
+  s.phase === "confirming" && s.name.trim() !== "" && s.typed === s.name;
 
-export function confirm(state: ConfirmState, event: ConfirmEvent): ConfirmState {
-  switch (event.type) {
-    case "start":
-      return state.phase === "running" ? state : { ...confirmInit(), phase: "confirming", requireText: event.requireText ?? null };
-    case "type":
-      return state.phase === "confirming" || state.phase === "error"
-        ? { ...state, phase: "confirming", typed: event.value, error: null }
-        : state;
-    case "cancel":
-      return state.phase === "running" ? state : confirmInit(); // cannot cancel mid-request
-    case "confirm":
-      return canConfirm(state) ? { ...state, phase: "running" } : state;
-    case "succeeded":
-      return state.phase === "running" ? { ...state, phase: "done" } : state;
-    case "failed":
-      return state.phase === "running" ? { ...state, phase: "error", error: event.message } : state;
-  }
+export function deletion(s: State, e: Event): Step<State, Effect> {
+  if (e.type === "start" && s.phase === "idle")
+    return { state: { phase: "confirming", name: e.name, typed: "" }, effects: [] };
+  if (e.type === "type" && s.phase === "confirming")
+    return { state: { ...s, typed: e.value }, effects: [] };
+  if (e.type === "cancel" && (s.phase === "confirming" || s.phase === "error"))
+    return { state: init(), effects: [] };
+  if ((e.type === "confirm" && canConfirm(s)) ||
+      (e.type === "retry" && s.phase === "error"))
+    return { state: { phase: "running" }, effects: [{ type: "delete" }] };
+  if (e.type === "succeeded" && s.phase === "running")
+    return { state: { phase: "done" }, effects: [] };
+  if (e.type === "failed" && s.phase === "running")
+    return { state: { phase: "error", message: e.message }, effects: [] };
+  return { state: s, effects: [] };
 }
 ```
 
-**2. Use it.** The component has no logic left in it.
+The key distinction is **entering** `running` versus **already being** there. Checking the phase returned by `send` alone cannot distinguish those cases. The reducer emits the effect only on entry. Every ignored event returns the same state and an empty effect list.
+
+### 2. Connect it to React
 
 ```tsx
-import { useMachine } from "statefold/react";
-import { canConfirm, confirm, confirmInit } from "./confirm";
+import { useEffectMachine } from "statefold/react";
+import { canConfirm, deletion, init } from "./delete";
 
-function DeleteButton({ name, onDelete }: { name: string; onDelete: () => Promise<void> }) {
-  const [state, send] = useMachine(confirm, confirmInit);
+type Props = { name: string; onDelete: () => Promise<void> };
 
-  async function run() {
-    if (send({ type: "confirm" }).phase !== "running") return; // send returns the next state
+export function DeleteButton({ name, onDelete }: Props) {
+  const [state, send] = useEffectMachine(deletion, init, async (_, report) => {
     try {
       await onDelete();
-      send({ type: "succeeded" });
-    } catch (e) {
-      send({ type: "failed", message: String(e) });
+      report({ type: "succeeded" });
+    } catch (error) {
+      report({ type: "failed", message: String(error) });
     }
-  }
+  });
 
-  if (state.phase === "idle") return <button onClick={() => send({ type: "start", requireText: name })}>Delete</button>;
+  if (state.phase === "idle")
+    return <button type="button" onClick={() => send({ type: "start", name })}>Delete</button>;
+  if (state.phase === "running") return <p role="status">Deleting…</p>;
+  if (state.phase === "done") return <p role="status">Deleted</p>;
+
+  const cancel = <button type="button" onClick={() => send({ type: "cancel" })}>Cancel</button>;
+  if (state.phase === "error") return (
+    <div>
+      <p role="alert">{state.message}</p>
+      <button type="button" onClick={() => send({ type: "retry" })}>Retry</button>
+      {cancel}
+    </div>
+  );
+
   return (
-    <form onSubmit={(e) => { e.preventDefault(); run(); }}>
-      <input value={state.typed} onChange={(e) => send({ type: "type", value: e.target.value })} />
-      <button disabled={!canConfirm(state)}>Confirm</button>
-      <button type="button" onClick={() => send({ type: "cancel" })}>Cancel</button>
-      {state.error && <p role="alert">{state.error}</p>}
+    <form onSubmit={e => { e.preventDefault(); send({ type: "confirm" }); }}>
+      <label>
+        Type {state.name} to delete
+        <input value={state.typed} onChange={e => send({ type: "type", value: e.target.value })} />
+      </label>
+      <button type="submit" disabled={!canConfirm(state)}>Confirm</button>
+      {cancel}
     </form>
   );
 }
 ```
 
-**3. Test it.** No rendering, no DOM, no mocks.
+Render one instance per project, keyed by its stable ID if the target can change. The hook updates the machine before it invokes the runner. A second submit in the same handler sees the updated machine even before React renders.
+
+This guard covers one mounted machine. For destructive operations, the server still needs to handle retries and requests from other tabs safely.
+
+### 3. Test the behaviour
+
+Import `replayEffects` from `statefold` and `deletion` and `init` from `./delete` to run the opening example with your test runner. The [regression suite](test/delete.test.ts) also checks the actual hook with two confirmations in one React update.
+
+| Events after entering the correct name | Final phase | Delete requests |
+| --- | --- | ---: |
+| Cancel → Confirm | idle | 0 |
+| Confirm → Confirm → Cancel | running | 1 |
+| Confirm → Failed → Confirm | error | 1 |
+| Confirm → Failed → Retry → Retry → Succeeded | done | 2 |
+
+For a form that saves data and displays a toast, see the [save reducer](test/save.ts) and [effect order tests](test/core.test.ts).
+
+## Choose the smallest tool that fits
+
+- **Independent values** such as a toggle or a search field are easy to keep in `useState`.
+- **Plain transitions** work well with React’s `useReducer`. Choose [`useMachine`](test/react.test.tsx) when a handler needs the next state immediately. Test a plain reducer with `replay`.
+- **Work triggered by a transition** fits `useEffectMachine`. Test the requests with `replayEffects`. If several requests can overlap, put request IDs in the events and check them in the reducer.
+- **Shared or embedded UI** can use `createStore` or `createEffectStore`. Subscribe from React with `useStore`, or from a web component, Vue, Svelte or Node with `store.subscribe`.
+- **Nested or parallel states** are a good reason to consider [XState](https://stately.ai/docs). Keep server caching and refetching in your query library.
+
+## Beyond React
+
+The same reducer can drive a CLI or a server process. For example, an agent loop can request a tool call, wait for approval and record the outcome as an event. Replay those events to check which calls it would request without running the tools again.
 
 ```ts
-import { replay } from "statefold";
+import { createEffectStore } from "statefold";
+import { deletion, init } from "./delete";
 
-it("cannot be cancelled while the request is running", () => {
-  const running = replay(confirm, confirmInit(), [{ type: "start" }, { type: "confirm" }]);
-  expect(confirm(running, { type: "cancel" })).toBe(running);
-});
+const store = createEffectStore(deletion, init(), effect => console.log(effect));
+const unsubscribe = store.subscribe(state => console.log(state.phase));
+store.send({ type: "start", name: "Acme" });
+unsubscribe();
 ```
-
-## Why this is worth a dependency
-
-**The rules are in one place.** Every transition is a `case`. A reviewer can read the whole behaviour of a screen top to bottom, and "what happens if they click twice?" has an answer you can point at.
-
-**Events that do not apply are ignored, by returning the same state.** That removes a class of bugs (double submits, a late response landing on a closed dialog) without any flags. It also means no re-render, because the state object did not change.
-
-**Tests run without a browser.** A machine test is a list of events and an assertion. The suite for a screen runs in milliseconds, so edge cases get written down instead of skipped.
-
-**`send` returns the next state.** React's `dispatch` returns nothing, so a handler cannot send an event and then act on the result. Here it can: `if (send({ type: "confirm" }).phase !== "running") return;`. Two sends in one handler both apply, in order.
-
-**Effects are data.** A machine can say "save this" without calling `fetch` (see below). You test what the machine asked for, and you swap how it is done.
-
-**Nothing to learn, and nothing to be locked into.** There is no DSL, no config object, no provider, no store to register with. The machine files never import statefold. If you remove the package, your logic and its tests are untouched; you would rewrite one 15-line hook.
-
-## Effects as data
-
-When a transition needs the outside world, return a description of the work next to the new state.
-
-```ts
-import type { Step } from "statefold";
-
-type SaveState = { phase: "editing" | "saving" | "saved" | "error"; value: string; error: string | null };
-type SaveEvent = { type: "edit"; value: string } | { type: "submit" } | { type: "saved" } | { type: "failed"; message: string };
-type SaveEffect = { type: "save"; value: string } | { type: "toast"; text: string };
-
-const only = (state: SaveState): Step<SaveState, SaveEffect> => ({ state, effects: [] });
-
-export function save(state: SaveState, event: SaveEvent): Step<SaveState, SaveEffect> {
-  switch (event.type) {
-    case "edit":
-      return state.phase === "saving" ? only(state) : only({ phase: "editing", value: event.value, error: null });
-    case "submit":
-      if (state.phase === "saving" || state.value.trim() === "") return only(state);
-      return { state: { ...state, phase: "saving" }, effects: [{ type: "save", value: state.value }] };
-    case "saved":
-      return state.phase === "saving"
-        ? { state: { ...state, phase: "saved" }, effects: [{ type: "toast", text: "Saved" }] }
-        : only(state);
-    case "failed":
-      return state.phase === "saving" ? only({ ...state, phase: "error", error: event.message }) : only(state);
-  }
-}
-```
-
-The component supplies the runner, which is the only place that touches the network:
-
-```tsx
-import { useEffectMachine } from "statefold/react";
-
-const [state, send] = useEffectMachine(save, saveInit, (effect, send) => {
-  if (effect.type === "save") {
-    api.save(effect.value).then(
-      () => send({ type: "saved" }),
-      (e) => send({ type: "failed", message: String(e) }),
-    );
-  }
-  if (effect.type === "toast") toast(effect.text);
-});
-```
-
-And the test asserts the request was asked for exactly once, with no mock of `api`:
-
-```ts
-import { replayEffects } from "statefold";
-
-const { state, effects } = replayEffects(save, saveInit(), [
-  { type: "edit", value: "hello" },
-  { type: "submit" },
-  { type: "submit" }, // double click
-]);
-expect(state.phase).toBe("saving");
-expect(effects).toEqual([{ type: "save", value: "hello" }]);
-```
-
-Effects run inside `send`, which means in an event handler or a callback, never during render. They run after the new state is committed, in the order the machine listed them.
-
-## Outside React
-
-The core has a small store for anything that is not a React component: a web component, a Vue or Svelte app, a widget embedded in someone else's page, a Node process.
-
-```js
-import { createStore } from "statefold";
-
-const store = createStore(confirm, confirmInit());
-const unsubscribe = store.subscribe((state) => render(state));
-store.send({ type: "start" });
-store.getState();
-```
-
-`createEffectStore(reducer, initial, run)` is the same with an effect runner. In React, `useStore(store)` subscribes a component to a store that lives outside it, which is how two components share one machine.
-
-## Where it fits
-
-**Many screens.** Each machine is a file with no shared store, no provider and no registration. Screen forty does not touch screen thirty-nine. This library was extracted from an app that runs about thirty screens' logic this way, each with its own test file.
-
-**Small, embedded UIs.** A widget, a micro-frontend or a web component cannot justify a state library. The core costs 328 bytes and does not care which framework hosts it.
-
-**Logic shared between client and server.** A machine is a pure function, so the same file runs in Node. The effects variant suits long-running loops (call a model, run a tool, wait for approval): the loop decides, an adapter performs, and a recorded list of events replays the whole run.
-
-**Code that people and AI assistants both edit.** A pure function with a table of tests is easy to change safely and easy to review.
-
-## When to use something else
-
-| You need | Use |
-|---|---|
-| A toggle, an input value, anything with no rules | `useState` |
-| Reducer logic, and you never need the result of a dispatch or effects | React's `useReducer` |
-| Nested or parallel states, timers and invoked actors as first-class concepts, a visual editor | [XState](https://stately.ai/docs) |
-| One global app store with selectors, middleware and devtools | Redux Toolkit or Zustand |
-| Server data: caching, refetching, pagination | TanStack Query |
-
-statefold is deliberately not a statechart library. A machine here is a reducer plus the discipline of a `phase` field. If your flow needs hierarchy or parallel regions, that discipline stops being enough and XState is the right tool.
-
-The idea is not new. It is the Elm architecture, and the reducer half of Redux, at the size of one component. statefold adds the three things that are tedious to hand-roll: a `send` that returns the next state, a tested rule for when effects run, and helpers that turn a list of events into a test.
 
 ## API
 
@@ -247,28 +218,8 @@ The idea is not new. It is the Elm architecture, and the reducer half of Redux, 
 
 React 18 or later. The test suite runs on React 19.
 
-## Conventions that make it work
+## Source and licence
 
-- Give the state a `phase` field with a closed set of values. It replaces combinations of booleans, so states like "loading and failed" cannot be written.
-- Name events after what happened (`submitted`, `failed`), not what should change (`setLoading`).
-- Return the same state object for an event that does not apply. Never throw.
-- Export an `init()` function and any guards (`canConfirm`) next to the reducer. Components and tests share them.
-- Keep the machine file free of imports from your UI or your API client.
+Read the [core](src/index.ts) and [React hooks](src/react.ts). The reducer pattern comes from Elm and Redux. Your application rules stay in ordinary functions that you can keep even if you remove the library.
 
-## For AI coding agents
-
-[`AGENTS.md`](AGENTS.md) ships inside the package. It tells an agent when to write a machine, when to leave `useState` alone, and the steps for writing one. Add this line to your project's `AGENTS.md` or `CLAUDE.md` so the agent reads it at the right moment:
-
-```md
-State with rules (phases, async results, guards) is a statefold machine: read
-`node_modules/statefold/AGENTS.md` before adding a third related `useState`, a
-state-syncing `useEffect`, or a loading/error boolean pair.
-```
-
-## Or copy it
-
-The whole core is one short file, [`src/index.ts`](src/index.ts), and the hooks are another, [`src/react.ts`](src/react.ts). If you would rather not add a dependency, copy them. The licence allows it.
-
-## Licence
-
-MIT
+[MIT](LICENSE)

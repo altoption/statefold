@@ -1,7 +1,9 @@
 import type { Step } from "../src/index.js";
 
 type State =
-  | { phase: "idle" | "running" | "done" }
+  | { phase: "idle" }
+  | { phase: "running" }
+  | { phase: "done" }
   | { phase: "confirming"; name: string; typed: string }
   | { phase: "error"; message: string };
 
